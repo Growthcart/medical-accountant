@@ -9,7 +9,7 @@ export function emailConfigured(): boolean {
   return Boolean(emailBinding() && envVar('EMAIL_FROM'));
 }
 
-async function sendEmail(msg: { to: string; subject: string; html: string; replyTo?: string }) {
+async function sendEmail(msg: { to: string; subject: string; html: string; text?: string; replyTo?: string }) {
   const binding = emailBinding();
   const from = envVar('EMAIL_FROM');
   if (!binding || !from) {
@@ -21,6 +21,7 @@ async function sendEmail(msg: { to: string; subject: string; html: string; reply
       to: msg.to,
       subject: msg.subject,
       html: msg.html,
+      ...(msg.text ? { text: msg.text } : {}),
       ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
     });
     return { data: { id: sent.messageId }, error: null };
@@ -129,21 +130,41 @@ function buildFieldTable(fields: FormFieldInfo[], data: Record<string, string>):
   return `<table style="width: 100%; border-collapse: collapse;">${fieldRows}</table>`;
 }
 
-function buildDefaultAdminHtml(formName: string, fields: FormFieldInfo[], data: Record<string, string>, submitterIp: string, submittedAt: string): string {
-  return `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto;">
-      <div style="background-color: #2563eb; padding: 20px 24px; border-radius: 8px 8px 0 0;">
-        <h1 style="color: white; margin: 0; font-size: 18px;">New Form Submission: ${escapeHtml(formName)}</h1>
-      </div>
-      <div style="background-color: #ffffff; padding: 24px; border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 8px 8px;">
-        ${buildFieldTable(fields, data)}
-        <div style="margin-top: 20px; padding-top: 16px; border-top: 1px solid #e5e7eb; color: #6b7280; font-size: 12px;">
-          <p style="margin: 4px 0;">Submitted at: ${escapeHtml(submittedAt)}</p>
-          <p style="margin: 4px 0;">IP Address: ${escapeHtml(submitterIp)}</p>
-        </div>
-      </div>
-    </div>
-  `;
+// "11 December 2026 at 17:21", Irish time.
+function formatIrishTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('en-IE', { timeZone: 'Europe/Dublin', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+// The team's notification: no design, just "Label: value" lines with bold labels, in the mail app's own font.
+// Long answers (textareas, e.g. the message) go last, under their label, keeping the visitor's line breaks.
+function buildDefaultAdminEmail(fields: FormFieldInfo[], data: Record<string, string>, submittedAt: string): { html: string; text: string } {
+  const filled = fields.filter((f) => data[f.name]);
+  const short = filled.filter((f) => f.type !== 'textarea');
+  const long = filled.filter((f) => f.type === 'textarea');
+  const plain = (f: FormFieldInfo) => (f.type === 'checkbox' ? (data[f.name] === 'true' ? 'Yes' : 'No') : data[f.name]);
+  const html = (f: FormFieldInfo) => {
+    const v = data[f.name];
+    if (f.type === 'file' && v.startsWith('http')) return `<a href="${escapeHtml(v)}">View uploaded file</a>`;
+    return escapeHtml(plain(f)).replace(/\r?\n/g, '<br>');
+  };
+  const when = formatIrishTime(submittedAt);
+  // "Name:", but "Where did you hear about us?" stays as it is.
+  const label = (f: FormFieldInfo) => (/[?:]$/.test(f.label.trim()) ? f.label.trim() : `${f.label.trim()}:`);
+
+  const htmlParts = [
+    short.map((f) => `<b>${escapeHtml(label(f))}</b> ${html(f)}`).join('<br>'),
+    ...long.map((f) => `<b>${escapeHtml(label(f))}</b><br>${html(f)}`),
+    `Submitted: ${escapeHtml(when)}`,
+  ].filter(Boolean);
+  const textParts = [
+    short.map((f) => `${label(f)} ${plain(f)}`).join('\n'),
+    ...long.map((f) => `${label(f)}\n${plain(f)}`),
+    `Submitted: ${when}`,
+  ].filter(Boolean);
+
+  return { html: `<div>${htmlParts.join('<br><br>')}</div>`, text: textParts.join('\n\n') };
 }
 
 function buildDefaultUserHtml(formName: string, fields: FormFieldInfo[], data: Record<string, string>): string {
@@ -175,6 +196,7 @@ export async function sendFormNotification({
   const subject = customSubject || `New submission: ${formName}`;
 
   let html: string;
+  let text: string | undefined;
   if (customTemplate) {
     const allFieldsHtml = buildFieldTable(fields, data);
     html = renderTemplate(customTemplate, fields, data, {
@@ -184,13 +206,14 @@ export async function sendFormNotification({
       all_fields: allFieldsHtml,
     });
   } else {
-    html = buildDefaultAdminHtml(formName, fields, data, submitterIp, submittedAt);
+    ({ html, text } = buildDefaultAdminEmail(fields, data, submittedAt));
   }
 
   const { data: sent, error } = await sendEmail({
     to: recipientEmail,
     subject,
     html,
+    text,
     replyTo: replyTo || undefined,
   });
 
